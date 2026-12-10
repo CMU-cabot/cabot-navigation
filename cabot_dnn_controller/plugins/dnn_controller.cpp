@@ -61,6 +61,7 @@ using cabot_dnn_controller::dnn_controller_constants::kWMax;
 using cabot_dnn_controller::dnn_controller_constants::kInputOdomName;
 using cabot_dnn_controller::dnn_controller_constants::kInputPlanName;
 using cabot_dnn_controller::dnn_controller_constants::kInputScanName;
+using cabot_dnn_controller::dnn_controller_constants::kInputScanMaskName;
 using cabot_dnn_controller::dnn_controller_constants::kInputOffsetSignName;
 using cabot_dnn_controller::dnn_controller_constants::kInputPeopleName;
 using cabot_dnn_controller::dnn_controller_constants::kOutputCmdName;
@@ -70,6 +71,72 @@ using cabot_dnn_controller::dnn_controller_constants::kOutputPeopleAttentionName
 using cabot_dnn_controller::dnn_controller_constants::kOutputRobotPeopleAttentionName;
 
 constexpr char kFootprintPublisherNodeName[] = "/footprint_publisher";
+
+std::int64_t scanStampNs(const sensor_msgs::msg::LaserScan & scan)
+{
+  return static_cast<std::int64_t>(scan.header.stamp.sec) * 1000000000 + scan.header.stamp.nanosec;
+}
+
+double scanSpan(const sensor_msgs::msg::LaserScan & scan)
+{
+  return std::copysign(1.0, scan.angle_increment) *
+         (static_cast<double>(scan.angle_max) - scan.angle_min);
+}
+
+bool hasScanGeometry(const sensor_msgs::msg::LaserScan & scan)
+{
+  const double span = scanSpan(scan);
+  return !scan.ranges.empty() && std::isfinite(span) && span >= 0.0 &&
+         std::isfinite(scan.angle_increment) && scan.angle_increment != 0.0f &&
+         std::isfinite(scan.range_min) && std::isfinite(scan.range_max) &&
+         0.0f <= scan.range_min && scan.range_min <= scan.range_max;
+}
+
+bool isScanReturn(const sensor_msgs::msg::LaserScan & scan, float distance)
+{
+  return std::isfinite(distance) && scan.range_min <= distance && distance <= scan.range_max;
+}
+
+void projectScan(
+  const sensor_msgs::msg::LaserScan & scan, const sensor_msgs::msg::LaserScan & latest,
+  const tf2::Transform & to_latest, float * distances, float * mask)
+{
+  constexpr double tau = 6.283185307179586;
+  const double increment = latest.angle_increment;
+  const double step = std::abs(increment) * (latest.ranges.size() > 1 ?
+    static_cast<double>(latest.ranges.size() - 1) / (kScanLength - 1) : 1.0);
+  const double ray_span = (latest.ranges.size() - 1) * std::abs(increment);
+  const double span = std::min(std::max(scanSpan(latest), ray_span), tau);
+  const bool full_circle =
+    std::max(latest.ranges.size() * std::abs(increment), span) >= tau - 1e-6;
+  // Wrap at the first bin edge for a full scan, or around the mid-angle of the FOV.
+  const double wrap_start = full_circle ? -step / 2 : (span - tau) / 2;
+  for (std::size_t i = 0; i < scan.ranges.size(); ++i) {
+    const float range = scan.ranges[i];
+    if (!isScanReturn(scan, range)) {
+      continue;
+    }
+    const double angle = scan.angle_min + i * static_cast<double>(scan.angle_increment);
+    const tf2::Vector3 point = to_latest * tf2::Vector3(
+      range * std::cos(angle), range * std::sin(angle), 0.0);
+    const float distance = std::hypot(point.x(), point.y());
+    if (!std::isfinite(distance)) {
+      continue;
+    }
+    double relative = std::copysign(1.0, increment) *
+      (std::atan2(point.y(), point.x()) - latest.angle_min);
+    relative -= tau * std::floor((relative - wrap_start) / tau);
+    if (!full_circle && (relative < -1e-9 || relative > span + 1e-9)) {
+      continue;
+    }
+    const auto bin = static_cast<std::size_t>(
+      std::clamp(std::floor(relative / step + 0.5), 0.0, static_cast<double>(kScanLength - 1)));
+    if (mask[bin] == 0.0f || distance < distances[bin]) {
+      distances[bin] = distance;
+      mask[bin] = 1.0f;
+    }
+  }
+}
 
 std::string commandAccelerationDiagnostic(
   const std_msgs::msg::Header & header, const std::string & controller,
@@ -329,13 +396,13 @@ void DnnController::configure(
     if (!trt_context_) {
       throw std::runtime_error("Failed to create TensorRT execution context");
     }
+    scan_history_length_ = tensorrt_utils::setScanInputShape(*trt_context_);
 
     CUDA_CHECK(cudaStreamCreate(&trt_stream_));
 
     bool input_shapes_set =
       trt_context_->setInputShape(kInputOdomName, nvinfer1::Dims3{1, odom_length_, 2}) &&
       trt_context_->setInputShape(kInputPlanName, nvinfer1::Dims3{1, plan_length_, 2}) &&
-      trt_context_->setInputShape(kInputScanName, nvinfer1::Dims2{1, kScanLength}) &&
       trt_context_->setInputShape(kInputOffsetSignName, nvinfer1::Dims2{1, 1});
     if (people_encoder_enabled_) {
       input_shapes_set = input_shapes_set &&
@@ -379,6 +446,7 @@ void DnnController::configure(
     d_odom_ = allocTensor(kInputOdomName);
     d_plan_ = allocTensor(kInputPlanName);
     d_scan_ = allocTensor(kInputScanName);
+    d_scan_mask_ = allocTensor(kInputScanMaskName);
     d_offset_sign_ = allocTensor(kInputOffsetSignName);
     if (people_encoder_enabled_) {
       d_people_ = allocTensor(kInputPeopleName);
@@ -395,6 +463,7 @@ void DnnController::configure(
       trt_context_->setTensorAddress(kInputOdomName, d_odom_) &&
       trt_context_->setTensorAddress(kInputPlanName, d_plan_) &&
       trt_context_->setTensorAddress(kInputScanName, d_scan_) &&
+      d_scan_mask_ && trt_context_->setTensorAddress(kInputScanMaskName, d_scan_mask_) &&
       trt_context_->setTensorAddress(kInputOffsetSignName, d_offset_sign_) &&
       trt_context_->setTensorAddress(kOutputCmdName, d_cmd_) &&
       trt_context_->setTensorAddress(kOutputVLogitsName, d_v_logits_) &&
@@ -448,9 +517,7 @@ void DnnController::configure(
   }
 
   auto scan_qos = rclcpp::SensorDataQoS();
-  // A control cycle only needs the newest scan.  Keeping SensorDataQoS's default
-  // history depth lets the controller drain obsolete scans after a load spike.
-  scan_qos.keep_last(1);
+  scan_qos.keep_last(scan_history_length_);
   scan_sub_ = node_->create_subscription<sensor_msgs::msg::LaserScan>(scan_topic_, scan_qos,
     std::bind(&DnnController::scanCallback, this, std::placeholders::_1));
   odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(odom_topic_, rclcpp::SensorDataQoS(),
@@ -507,7 +574,8 @@ void DnnController::cleanup()
   scan_sub_.reset();
   {
     std::lock_guard<std::mutex> scan_lock(scan_mutex_);
-    last_scan_.reset();
+    scan_history_.clear();
+    scan_cutoff_ns_ = 0;
   }
   people_sub_.reset();
   people_attention_pub_.reset();
@@ -523,6 +591,7 @@ void DnnController::cleanup()
   if (d_odom_) { CUDA_CHECK(cudaFree(d_odom_)); d_odom_ = nullptr; }
   if (d_plan_) { CUDA_CHECK(cudaFree(d_plan_)); d_plan_ = nullptr; }
   if (d_scan_) { CUDA_CHECK(cudaFree(d_scan_)); d_scan_ = nullptr; }
+  if (d_scan_mask_) { CUDA_CHECK(cudaFree(d_scan_mask_)); d_scan_mask_ = nullptr; }
   if (d_offset_sign_) { CUDA_CHECK(cudaFree(d_offset_sign_)); d_offset_sign_ = nullptr; }
   if (d_people_) { CUDA_CHECK(cudaFree(d_people_)); d_people_ = nullptr; }
   if (d_cmd_)  { CUDA_CHECK(cudaFree(d_cmd_));  d_cmd_  = nullptr; }
@@ -540,6 +609,7 @@ void DnnController::cleanup()
   tf_.reset();
   clock_.reset();
   node_.reset();
+  scan_history_length_ = 1;
   people_encoder_enabled_ = false;
   input_velocity_ = false;
   num_people_ = 0;
@@ -552,6 +622,7 @@ void DnnController::cleanup()
 void DnnController::activate()
 {
   resetCommandLimiter("activate");
+  resetScanHistory();
   std::lock_guard<std::mutex> command_lock(command_mutex_);
   has_follow_path_goal_ = false;
   follow_path_running_ = false;
@@ -560,6 +631,7 @@ void DnnController::activate()
 void DnnController::deactivate()
 {
   resetCommandLimiter("deactivate");
+  resetScanHistory();
   std::lock_guard<std::mutex> command_lock(command_mutex_);
   has_follow_path_goal_ = false;
   follow_path_running_ = false;
@@ -656,6 +728,9 @@ void DnnController::followPathStatusCallback(
       }
     }
     reset = follow_path_running_ && (interrupted || !successor);
+    if (reset || (!follow_path_running_ && successor)) {
+      resetScanHistory();
+    }
     if (successor) {
       follow_path_goal_id_ = successor->goal_info.goal_id.uuid;
       has_follow_path_goal_ = true;
@@ -666,6 +741,47 @@ void DnnController::followPathStatusCallback(
   }
   if (reset) {
     resetCommandLimiter("follow_path_interrupted");
+  }
+}
+
+void DnnController::buildScanInput(
+  const ScanHistory & scans, std::vector<float> & distances, std::vector<float> & mask) const
+{
+  distances.assign(scan_history_length_ * kScanLength, kScanRangeMax);
+  mask.assign(distances.size(), 0.0f);
+  const auto & latest = *scans.front();
+  if (!hasScanGeometry(latest)) {
+    return;
+  }
+  if (latest.ranges.size() == kScanLength) {
+    for (std::size_t i = 0; i < kScanLength; ++i) {
+      if (isScanReturn(latest, latest.ranges[i])) {
+        distances[i] = latest.ranges[i];
+        mask[i] = 1.0f;
+      }
+    }
+  } else {
+    projectScan(latest, latest, tf2::Transform::getIdentity(), distances.data(), mask.data());
+  }
+  if (scans.size() == 1 || scanStampNs(latest) <= 0) {
+    return;
+  }
+  const rclcpp::Time latest_time(latest.header.stamp);
+  for (std::size_t i = 1; i < scans.size(); ++i) {
+    const auto & past = *scans[i];
+    if (scanStampNs(past) <= 0 || !hasScanGeometry(past)) {
+      continue;
+    }
+    try {
+      const auto tf = tf_->lookupTransform(
+        scan_frame_, latest_time, past.header.frame_id, rclcpp::Time(past.header.stamp), "odom");
+      tf2::Transform to_latest;
+      tf2::fromMsg(tf.transform, to_latest);
+      const auto offset = i * kScanLength;
+      projectScan(past, latest, to_latest, distances.data() + offset, mask.data() + offset);
+    } catch (const tf2::TransformException &) {
+      // This scan stays masked out when its acquisition-time transform is missing.
+    }
   }
 }
 
@@ -895,17 +1011,17 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
     odom_header = last_odom_header_;
   }
 
-  sensor_msgs::msg::LaserScan::SharedPtr scan_msg;
+  ScanHistory scans;
   std::unordered_map<std::string, std::deque<PeopleHistoryRecord>> people_history;
   {
     std::scoped_lock state_lock(scan_mutex_, people_mutex_);
-    scan_msg = last_scan_;
+    scans = scan_history_;
     people_history = people_history_;
   }
   // Keep the inference time at or after every scan-aligned history record in the snapshot.
   cmd.header.stamp = clock_->now();
 
-  if (odom_history.empty() || !scan_msg) {
+  if (odom_history.empty() || scans.empty()) {
     RCLCPP_INFO(logger_, "odom or scan is not ready, return 0 velocity command");
     return cmd;
   }
@@ -915,12 +1031,6 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
       odom_history.size(), static_cast<size_t>(odom_length_));
     return cmd;
   }
-  if (scan_msg->ranges.size() != kScanLength) {
-    RCLCPP_ERROR(logger_, "scan size is not correct, return 0 velocity command, input size=%ld, expected size=%ld",
-      scan_msg->ranges.size(), kScanLength);
-    return cmd;
-  }
-
   std::vector<float> h_odom(1 * odom_length_ * 2, 0.0f);
   for (size_t i = 0; i < odom_length_; i++) {
     if (!std::isfinite(odom_history[i].vx) || !std::isfinite(odom_history[i].wz)) {
@@ -1017,14 +1127,9 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
     h_plan[i * 2 + 1] = base_plan_poses_from_nearest[plan_index][1];
   }
 
-  std::vector<float> h_scan(1 * kScanLength, 0.0f);
-  for (size_t i = 0; i < kScanLength; i++) {
-    float r = scan_msg->ranges[i];
-    if (!std::isfinite(r)) {
-      r = kScanRangeMax;
-    }
-    h_scan[i] = r;
-  }
+  std::vector<float> h_scan;
+  std::vector<float> h_scan_mask;
+  buildScanInput(scans, h_scan, h_scan_mask);
 
   std::vector<float> h_people;
   if (people_encoder_enabled_) {
@@ -1047,6 +1152,9 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
     cabot_dnn_controller::tensorrt_utils::copyFloatHostToDevice(
       d_scan_, h_scan.data(), h_scan.size(),
       trt_engine_->getTensorDataType(kInputScanName), trt_stream_);
+    cabot_dnn_controller::tensorrt_utils::copyFloatHostToDevice(
+      d_scan_mask_, h_scan_mask.data(), h_scan_mask.size(),
+      trt_engine_->getTensorDataType(kInputScanMaskName), trt_stream_);
     cabot_dnn_controller::tensorrt_utils::copyFloatHostToDevice(
       d_offset_sign_, &h_offset_sign, 1,
       trt_engine_->getTensorDataType(kInputOffsetSignName), trt_stream_);
@@ -1268,9 +1376,14 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
     const auto & r_scan = tf_base_link_scan.transform.rotation;
     const double scan_yaw = std::atan2(2.0 * (r_scan.w * r_scan.z + r_scan.x * r_scan.y), 1.0 - 2.0 * (r_scan.y * r_scan.y + r_scan.z * r_scan.z));
     std::vector<std::array<float, 2>> base_scan_points;
-    base_scan_points.reserve(kScanLength);
-    for (size_t i = 0; i < kScanLength; i++) {
-      const float r = h_scan[i];
+    const auto & scan_msg = scans.front();
+    const auto scan_size = hasScanGeometry(*scan_msg) ? scan_msg->ranges.size() : 0;
+    base_scan_points.reserve(scan_size);
+    for (size_t i = 0; i < scan_size; i++) {
+      const float r = scan_msg->ranges[i];
+      if (!isScanReturn(*scan_msg, r)) {
+        continue;
+      }
       const float angle = scan_msg->angle_min + i * scan_msg->angle_increment;
 
       const float local_x = r * std::cos(angle);
@@ -1530,9 +1643,29 @@ void DnnController::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr ms
 {
   const rclcpp::Time stamp = clock_->now();
   std::scoped_lock state_lock(scan_mutex_, people_mutex_);
-  last_scan_ = msg;
+  const auto scan_stamp = scanStampNs(*msg);
+  if (scan_stamp < scan_cutoff_ns_) {
+    return;
+  }
+  const auto latest_stamp = scan_history_.empty() ? -1 : scanStampNs(*scan_history_.front());
+  if (scan_stamp > latest_stamp) {
+    scan_history_.push_front(msg);
+    if (scan_history_.size() > scan_history_length_) {
+      scan_history_.pop_back();
+    }
+  } else if (scan_stamp == latest_stamp) {
+    scan_history_.front() = msg;
+  }
   // Advance people history on each /scan update using the latest /people observation.
   updatePeopleHistoryLocked(stamp.nanoseconds());
+}
+
+void DnnController::resetScanHistory()
+{
+  const auto stamp = clock_->now().nanoseconds();
+  std::lock_guard<std::mutex> lock(scan_mutex_);
+  scan_history_.clear();
+  scan_cutoff_ns_ = stamp;
 }
 
 void DnnController::updatePeopleHistoryLocked(const std::int64_t stamp_ns)

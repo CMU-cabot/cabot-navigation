@@ -142,12 +142,16 @@ private:
 
   void odomCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
   void scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg);
+  void resetScanHistory();
   void peopleCallback(const people_msgs::msg::People::SharedPtr msg);
   void followPathStatusCallback(const action_msgs::msg::GoalStatusArray::SharedPtr msg);
   void resetCommandLimiter(const char * reason);
   rcl_interfaces::msg::SetParametersResult param_set_callback(
     const std::vector<rclcpp::Parameter> & parameters);
   void updatePeopleHistoryLocked(std::int64_t stamp_ns);
+  using ScanHistory = std::deque<sensor_msgs::msg::LaserScan::ConstSharedPtr>;
+  void buildScanInput(
+    const ScanHistory & scans, std::vector<float> & distances, std::vector<float> & mask) const;
   std::vector<float> buildPeopleInput(
     const geometry_msgs::msg::TransformStamped & tf_base_link_map,
     const rclcpp::Time & current_time,
@@ -173,7 +177,8 @@ private:
   std::vector<PlanarVelocity> odom_history_;
   std_msgs::msg::Header last_odom_header_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
-  sensor_msgs::msg::LaserScan::SharedPtr last_scan_;
+  ScanHistory scan_history_;
+  std::int64_t scan_cutoff_ns_{0};
   rclcpp::Subscription<people_msgs::msg::People>::SharedPtr people_sub_;
   std::unordered_map<std::string, PeopleHistoryRecord> latest_people_;
   bool has_people_observation_{false};
@@ -222,6 +227,7 @@ private:
   void* d_odom_{nullptr};
   void* d_plan_{nullptr};
   void* d_scan_{nullptr};
+  void* d_scan_mask_{nullptr};
   void* d_offset_sign_{nullptr};
   void* d_people_{nullptr};
   void* d_cmd_{nullptr};
@@ -232,6 +238,7 @@ private:
   dnn_controller_constants::ActionMode action_mode_;
   int odom_length_;
   int plan_length_;
+  std::size_t scan_history_length_{1};
   bool people_encoder_enabled_{false};
   bool input_velocity_{false};
   int num_people_{0};

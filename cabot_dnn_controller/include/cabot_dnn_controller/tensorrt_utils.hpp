@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "cabot_dnn_controller/dnn_controller_constants.hpp"
+
 namespace cabot_dnn_controller
 {
 namespace tensorrt_utils
@@ -49,6 +51,19 @@ inline size_t elementSize(nvinfer1::DataType t)
 inline size_t bytesFor(const nvinfer1::Dims & d, nvinfer1::DataType t)
 {
   return volume(d) * elementSize(t);
+}
+
+inline size_t setScanInputShape(nvinfer1::IExecutionContext & context)
+{
+  using namespace dnn_controller_constants;
+  const nvinfer1::Dims shape = context.getTensorShape(kInputScanName);
+  if (shape.nbDims != 3 || shape.d[0] != 1 || shape.d[1] <= 0 || shape.d[2] != kScanLength ||
+    !context.setInputShape(kInputScanName, shape) ||
+    !context.setInputShape(kInputScanMaskName, shape))
+  {
+    throw std::runtime_error("TensorRT engine requires scan and scan_mask inputs shaped (1, H, 1200)");
+  }
+  return static_cast<size_t>(shape.d[1]);
 }
 
 inline void copyFloatHostToDevice(

@@ -25,7 +25,6 @@ namespace
 
 using cabot_dnn_controller::dnn_controller_constants::ActionMode;
 
-using cabot_dnn_controller::dnn_controller_constants::kScanLength;
 using cabot_dnn_controller::dnn_controller_constants::kPeopleDim;
 using cabot_dnn_controller::dnn_controller_constants::kPeopleDimWithVelocity;
 
@@ -37,6 +36,7 @@ using cabot_dnn_controller::dnn_controller_constants::kWMax;
 using cabot_dnn_controller::dnn_controller_constants::kInputOdomName;
 using cabot_dnn_controller::dnn_controller_constants::kInputPlanName;
 using cabot_dnn_controller::dnn_controller_constants::kInputScanName;
+using cabot_dnn_controller::dnn_controller_constants::kInputScanMaskName;
 using cabot_dnn_controller::dnn_controller_constants::kInputOffsetSignName;
 using cabot_dnn_controller::dnn_controller_constants::kInputPeopleName;
 using cabot_dnn_controller::dnn_controller_constants::kOutputCmdName;
@@ -218,6 +218,7 @@ int main(int argc, char ** argv)
     const std::filesystem::path odom_path = data_path / "odom.bin";
     const std::filesystem::path plan_path = data_path / "plan.bin";
     const std::filesystem::path scan_path = data_path / "scan.bin";
+    const std::filesystem::path scan_mask_path = data_path / "scan_mask.bin";
     const std::filesystem::path offset_sign_path = data_path / "offset_sign.bin";
     const std::filesystem::path people_path = data_path / "people.bin";
     const std::filesystem::path out_path = data_path / "out.bin";
@@ -227,14 +228,12 @@ int main(int argc, char ** argv)
 
     const size_t odom_count = static_cast<size_t>(odom_length) * 2;
     const size_t plan_count = static_cast<size_t>(plan_length) * 2;
-    const size_t scan_count = static_cast<size_t>(kScanLength);
     const size_t people_count =
       static_cast<size_t>(num_people) * static_cast<size_t>(people_history_length) *
       static_cast<size_t>(people_dim);
 
     const std::vector<float> h_odom = readFloatBin(odom_path, odom_count);
     const std::vector<float> h_plan = readFloatBin(plan_path, plan_count);
-    const std::vector<float> h_scan = readFloatBin(scan_path, scan_count);
     const std::vector<float> h_offset_sign = readFloatBin(offset_sign_path, 1);
     std::vector<float> h_people;
     std::vector<float> h_people_attention_gt;
@@ -310,11 +309,15 @@ int main(int argc, char ** argv)
       std::cerr << "Failed to create TensorRT execution context" << std::endl;
       return 1;
     }
+    namespace trt_utils = cabot_dnn_controller::tensorrt_utils;
+    trt_utils::setScanInputShape(*context);
+    const size_t scan_count = trt_utils::volume(context->getTensorShape(kInputScanName));
+    const std::vector<float> h_scan = readFloatBin(scan_path, scan_count);
+    const std::vector<float> h_scan_mask = readFloatBin(scan_mask_path, scan_count);
 
     bool input_shapes_set =
       context->setInputShape(kInputOdomName, nvinfer1::Dims3{1, odom_length, 2}) &&
       context->setInputShape(kInputPlanName, nvinfer1::Dims3{1, plan_length, 2}) &&
-      context->setInputShape(kInputScanName, nvinfer1::Dims2{1, kScanLength}) &&
       context->setInputShape(kInputOffsetSignName, nvinfer1::Dims2{1, 1});
     if (people_encoder_enabled) {
       input_shapes_set = input_shapes_set &&
@@ -367,6 +370,9 @@ int main(int argc, char ** argv)
     cabot_dnn_controller::tensorrt_utils::copyFloatHostToDevice(
       device_buffers.at(kInputScanName), h_scan.data(), h_scan.size(),
       engine->getTensorDataType(kInputScanName), stream);
+    cabot_dnn_controller::tensorrt_utils::copyFloatHostToDevice(
+      device_buffers.at(kInputScanMaskName), h_scan_mask.data(), h_scan_mask.size(),
+      engine->getTensorDataType(kInputScanMaskName), stream);
     cabot_dnn_controller::tensorrt_utils::copyFloatHostToDevice(
       device_buffers.at(kInputOffsetSignName), h_offset_sign.data(), h_offset_sign.size(),
       engine->getTensorDataType(kInputOffsetSignName), stream);
