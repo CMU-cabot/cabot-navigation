@@ -56,6 +56,7 @@ set(_pytest_tests
   test_geoutil.py
   test_i18n.py
   test_navgoal.py
+  test_speed_menu.py
   test_status.py
   test_turn_detector.py
   # Add other test files here
