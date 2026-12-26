@@ -41,7 +41,7 @@ import traceback
 import types
 import yaml
 
-from rcl_interfaces.msg import ParameterDescriptor, ParameterType
+from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 import std_msgs.msg
@@ -56,6 +56,12 @@ from cabot_ui.plugin import NavigationPlugins, EventMapperPlugins
 
 from diagnostic_updater import Updater, FunctionDiagnosticTask
 from diagnostic_msgs.msg import DiagnosticStatus
+
+
+def declare_speed(node, name):
+    """speed in m/s as a float, or None if the parameter is empty or not set"""
+    value = node.declare_parameter(name, None, ParameterDescriptor(dynamic_typing=True)).value
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 class CabotUIManager(object):
@@ -104,21 +110,15 @@ class CabotUIManager(object):
             menu_file = self._node.declare_parameter('menu_file', '').value
             with open(menu_file, 'r') as stream:
                 menu_obj = yaml.safe_load(stream)
-                # overwrite init_speed if it is set
                 if "max_velocity_menu" in menu_obj:
-                    try:
-                        desc = ParameterDescriptor()
-                        desc.type = ParameterType.PARAMETER_NOT_SET
-                        desc.dynamic_typing = True
-                        self._node.declare_parameter('init_speed', None, descriptor=desc)
-                        init_speed = self._node.get_parameter("init_speed").value
-                        # check if init_speed is not empty and is float num
-                        if init_speed is not None and isinstance(init_speed, float):
-                            self._logger.error(f"init_speed is {init_speed}")
-                            menu_obj["max_velocity_menu"]["value"] = init_speed
-                    except:  # noqa: #722
-                        self._logger.error(traceback.format_exc())
-                        pass
+                    speed_menu = menu_obj["max_velocity_menu"]
+                    max_speed = declare_speed(self._node, "max_speed")
+                    speed_menu["max"] = min(2.75, 1.0 if max_speed is None else max_speed)
+                    speed_menu["default"] = min(speed_menu["default"], speed_menu["max"])
+                    # overwrite the saved speed if init_speed is set
+                    init_speed = declare_speed(self._node, "init_speed")
+                    if init_speed is not None:
+                        speed_menu["value"] = min(init_speed, speed_menu["max"])
                 self.main_menu = Menu.create_menu(menu_obj, {"menu": "main_menu"})
             self.speed_menu = None
             if self.main_menu:
@@ -126,22 +126,6 @@ class CabotUIManager(object):
                 self.speed_menu = self.main_menu.get_menu_by_identifier("max_velocity_menu")
             else:
                 self._logger.error("menu is not initialized")
-            if self.speed_menu:
-                max_speed = min(2.75, self._node.declare_parameter("max_speed", 1.0).value)
-                self.speed_menu._max = max_speed
-                init_speed = self.speed_menu.value
-                try:
-                    desc = ParameterDescriptor()
-                    desc.type = ParameterType.PARAMETER_DOUBLE
-                    self._node.declare_parameter('init_speed', None, descriptor=desc)
-                    temp = self._node.get_parameter("init_speed").value
-                    if temp is not None:
-                        init_speed = min(temp, max_speed)
-                except:  # noqa: #722
-                    self._logger.error(traceback.format_exc())
-                    pass
-                self._logger.info(f"Initial Speed = {init_speed}")
-                self.speed_menu.set_value(init_speed)
             self.menu_stack = []
             self._logger.info("create_menu completed")
         except:  # noqa: #722

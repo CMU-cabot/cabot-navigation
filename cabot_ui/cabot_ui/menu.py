@@ -523,7 +523,7 @@ class MenuAdjust(Menu):
         else:
             def callback(value):
                 CaBotRclpyUtil.info(f"got saved {value=}")
-                self._current = value
+                self._current = max(self._min, min(value, self._max))
                 self._check_action_once()
             # use default value if value cannot be retrieved
             self._current = self._default
