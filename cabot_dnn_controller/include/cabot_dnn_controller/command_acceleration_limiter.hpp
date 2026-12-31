@@ -10,7 +10,7 @@ namespace cabot_dnn_controller
 
 // Limit base_footprint commands [m/s, rad/s] after maximum-velocity scaling and
 // before odom_adapter's wheel-center compensation. Bounds are [m/s^2, rad/s^2].
-// Use the previous limited command and actual ROS timestamp difference [ns].
+// Use the previous applied command and actual ROS timestamp difference [ns].
 // Share one normalized acceleration budget between translation and rotation.
 // Require |dv| / max_linear_acceleration + |dw| / max_angular_acceleration <= dt.
 // Scaling both changes together reduces simultaneous wheel acceleration demands
@@ -36,6 +36,18 @@ public:
     previous_angular_ = 0.0;
   }
 
+  void setPreviousCommand(double linear, double angular, std::int64_t stamp_ns)
+  {
+    if (!std::isfinite(linear) || !std::isfinite(angular)) {
+      reset();
+      return;
+    }
+    initialized_ = true;
+    previous_linear_ = linear;
+    previous_angular_ = angular;
+    previous_stamp_ns_ = stamp_ns;
+  }
+
   Result limit(
     double linear, double angular, std::int64_t stamp_ns,
     double max_linear_acceleration = 1.0, double max_angular_acceleration = 3.5)
@@ -52,9 +64,7 @@ public:
 
     const bool restart = !initialized_ || stamp_ns < previous_stamp_ns_;
     if (restart) {
-      reset();
-      initialized_ = true;
-      previous_stamp_ns_ = stamp_ns;
+      setPreviousCommand(0.0, 0.0, stamp_ns);
       return {0.0, 0.0, 0.0, linear != 0.0 || angular != 0.0, true};
     }
 
@@ -68,9 +78,7 @@ public:
     const double scale = limited ? dt / required_dt : 1.0;
     const double limited_linear = limited ? previous_linear_ + scale * linear_delta : linear;
     const double limited_angular = limited ? previous_angular_ + scale * angular_delta : angular;
-    previous_linear_ = limited_linear;
-    previous_angular_ = limited_angular;
-    previous_stamp_ns_ = stamp_ns;
+    setPreviousCommand(limited_linear, limited_angular, stamp_ns);
     return {limited_linear, limited_angular, dt, limited, false};
   }
 

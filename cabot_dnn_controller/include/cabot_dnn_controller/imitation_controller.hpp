@@ -1,27 +1,28 @@
-#ifndef CABOT_DNN_CONTROLLER__DAGGER_CONTROLLER_HPP_
-#define CABOT_DNN_CONTROLLER__DAGGER_CONTROLLER_HPP_
+#ifndef CABOT_DNN_CONTROLLER__IMITATION_CONTROLLER_HPP_
+#define CABOT_DNN_CONTROLLER__IMITATION_CONTROLLER_HPP_
 
 #include <memory>
-#include <string>
 #include <random>
-#include <vector>
+#include <string>
 
-#include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
-#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav2_core/controller.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
+#include "pluginlib/class_loader.hpp"
+#include "rclcpp/rclcpp.hpp"
 #include "tf2_ros/buffer.h"
 
 namespace cabot_dnn_controller
 {
 
-class DaggerController : public nav2_core::Controller
+class DnnController;
+
+class ImitationController : public nav2_core::Controller
 {
 public:
-  DaggerController() = default;
-  ~DaggerController() override = default;
+  ImitationController() = default;
+  ~ImitationController() override = default;
 
   void configure(
     const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent,
@@ -44,7 +45,7 @@ public:
 
 private:
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
-  rclcpp::Logger logger_{rclcpp::get_logger("dagger_controller")};
+  rclcpp::Logger logger_{rclcpp::get_logger("imitation_controller")};
   rclcpp::Clock::SharedPtr clock_;
   std::string name_;
 
@@ -62,9 +63,9 @@ private:
   std::unique_ptr<pluginlib::ClassLoader<nav2_core::Controller>> loader_;
   std::shared_ptr<nav2_core::Controller> oracle_;
   std::shared_ptr<nav2_core::Controller> policy_;
+  std::shared_ptr<DnnController> dnn_policy_;
   std::mt19937 rng_;
   std::bernoulli_distribution bernoulli_dist_;
-  rclcpp::Duration policy_diff_hold_duration_{0, 0};
   rclcpp::Duration policy_recovery_duration_{0, 0};
   rclcpp::Time policy_disabled_until_;
 
@@ -73,4 +74,4 @@ private:
 
 }  // namespace cabot_dnn_controller
 
-#endif  // CABOT_DNN_CONTROLLER__DAGGER_CONTROLLER_HPP_
+#endif  // CABOT_DNN_CONTROLLER__IMITATION_CONTROLLER_HPP_

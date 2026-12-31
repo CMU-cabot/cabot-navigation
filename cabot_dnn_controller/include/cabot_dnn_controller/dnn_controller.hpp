@@ -4,11 +4,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include <NvInfer.h>
@@ -17,10 +15,10 @@
 #include "cabot_dnn_controller/command_acceleration_limiter.hpp"
 #include "cabot_dnn_controller/dnn_controller_constants.hpp"
 #include "cabot_dnn_controller/msg/attention_weights.hpp"
+#include "cabot_dnn_controller/observation.hpp"
 #include "cabot_dnn_controller/tensorrt_utils.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
-#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav2_core/controller.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
 #include "nav_msgs/msg/path.hpp"
@@ -118,21 +116,10 @@ public:
 
   void setSpeedLimit(const double & speed_limit, const bool & percentage) override;
 
+  void setPreviousCommand(const geometry_msgs::msg::Twist & command, const rclcpp::Time & stamp);
+  void resetCommandLimiter(const char * reason);
+
 private:
-  struct PlanarVelocity
-  {
-    float vx{0.0f};
-    float wz{0.0f};
-  };
-
-  struct PeopleHistoryRecord
-  {
-    std::int64_t stamp_ns{0};
-    std::array<float, 2> position{0.0f, 0.0f};
-    std::array<float, 2> velocity{0.0f, 0.0f};
-    float presence{0.0f};
-  };
-
   struct CommandCycleGuard
   {
     DnnController & controller;
@@ -140,22 +127,13 @@ private:
     ~CommandCycleGuard();
   };
 
+  rclcpp::Time inputTimeLocked();
   void odomCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
   void scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg);
   void peopleCallback(const people_msgs::msg::People::SharedPtr msg);
   void followPathStatusCallback(const action_msgs::msg::GoalStatusArray::SharedPtr msg);
-  void resetCommandLimiter(const char * reason);
   rcl_interfaces::msg::SetParametersResult param_set_callback(
     const std::vector<rclcpp::Parameter> & parameters);
-  void updatePeopleHistoryLocked(std::int64_t stamp_ns);
-  std::vector<float> buildPeopleInput(
-    const geometry_msgs::msg::TransformStamped & tf_base_link_map,
-    const rclcpp::Time & current_time,
-    const std::unordered_map<std::string, std::deque<PeopleHistoryRecord>> &
-    people_history);
-  std::vector<std::array<float, 2>> transformPoints2D(
-    const std::vector<std::array<float, 2>> & points,
-    const geometry_msgs::msg::TransformStamped & tf) const;
   void publishAttention(
     const std::vector<float> & people_attention,
     const std::vector<float> & robot_people_attention,
@@ -166,18 +144,13 @@ private:
   rclcpp::Clock::SharedPtr clock_;
   std::string name_;
 
-  nav_msgs::msg::Path global_plan_;
+  std::int64_t last_input_ns_{0};
+  ObservationBuffer observations_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
-  std::vector<PlanarVelocity> odom_history_;
-  std_msgs::msg::Header last_odom_header_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
-  sensor_msgs::msg::LaserScan::SharedPtr last_scan_;
   rclcpp::Subscription<people_msgs::msg::People>::SharedPtr people_sub_;
-  std::unordered_map<std::string, PeopleHistoryRecord> latest_people_;
-  bool has_people_observation_{false};
-  std::unordered_map<std::string, std::deque<PeopleHistoryRecord>> people_history_;
   rclcpp::AsyncParametersClient::SharedPtr offset_sign_client_;
   std::shared_ptr<rclcpp::ParameterEventHandler> offset_sign_event_handler_;
   rclcpp::ParameterCallbackHandle::SharedPtr offset_sign_callback_handle_;
@@ -190,7 +163,6 @@ private:
   rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr follow_path_status_sub_;
   CommandAccelerationLimiter command_acceleration_limiter_;
   std::mutex command_mutex_;
-  bool dagger_policy_{false};
   double max_linear_acceleration_{1.0};
   double max_angular_acceleration_{3.5};
   std::array<uint8_t, 16> follow_path_goal_id_{};
@@ -204,6 +176,7 @@ private:
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr
     param_change_callback_handle_;
   double transform_tolerance_;
+  std::int64_t control_period_ns_{0};
   std::string base_link_frame_;
   std::string map_frame_;
   std::string scan_frame_;
@@ -242,10 +215,7 @@ private:
   int v_num_bins_;
   int w_num_bins_;
   std::mutex trt_mutex_;
-  std::mutex plan_mutex_;
-  std::mutex odom_mutex_;
-  std::mutex scan_mutex_;
-  std::mutex people_mutex_;
+  std::mutex input_mutex_;
 };
 
 }  // namespace cabot_dnn_controller

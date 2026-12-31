@@ -18,6 +18,7 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(OpenCV REQUIRED)
@@ -33,8 +34,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 )
 
 add_library(dnn_controllers SHARED
-  plugins/dagger_controller.cpp
+  plugins/imitation_controller.cpp
   plugins/dnn_controller.cpp
+  src/observation.cpp
 )
 
 target_include_directories(dnn_controllers PUBLIC
@@ -54,6 +56,7 @@ ament_target_dependencies(dnn_controllers
   rclcpp_lifecycle
   sensor_msgs
   std_msgs
+  tf2
   tf2_ros
   tf2_geometry_msgs
   cv_bridge

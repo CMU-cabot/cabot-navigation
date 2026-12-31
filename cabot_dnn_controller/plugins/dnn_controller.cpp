@@ -10,12 +10,10 @@
 #include <cstdint>
 #include <future>
 #include <iomanip>
-#include <limits>
 #include <locale>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 
 #include <opencv2/imgproc.hpp>
@@ -34,7 +32,6 @@
 #include "cabot_dnn_controller/dnn_controller_constants.hpp"
 #include "cabot_dnn_controller/tensorrt_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
-#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
 namespace cabot_dnn_controller
 {
@@ -49,7 +46,6 @@ constexpr float kCabot3K4BodyWidth = 0.24f;
 using cabot_dnn_controller::dnn_controller_constants::ActionMode;
 
 using cabot_dnn_controller::dnn_controller_constants::kScanLength;
-using cabot_dnn_controller::dnn_controller_constants::kScanRangeMax;
 using cabot_dnn_controller::dnn_controller_constants::kPeopleDim;
 using cabot_dnn_controller::dnn_controller_constants::kPeopleDimWithVelocity;
 
@@ -124,39 +120,6 @@ bool hasIOTensor(const nvinfer1::ICudaEngine & engine, const char * tensor_name)
   return false;
 }
 
-double yawFromTransform(const geometry_msgs::msg::TransformStamped & tf)
-{
-  const auto & r = tf.transform.rotation;
-  return std::atan2(2.0 * (r.w * r.z + r.x * r.y), 1.0 - 2.0 * (r.y * r.y + r.z * r.z));
-}
-
-std::array<float, 2> transformPoint2D(
-  const std::array<float, 2> & point,
-  const geometry_msgs::msg::TransformStamped & tf)
-{
-  const auto & t = tf.transform.translation;
-  const double yaw = yawFromTransform(tf);
-  const double cy = std::cos(yaw);
-  const double sy = std::sin(yaw);
-  return {
-    static_cast<float>(t.x + cy * point[0] - sy * point[1]),
-    static_cast<float>(t.y + sy * point[0] + cy * point[1]),
-  };
-}
-
-std::array<float, 2> transformVector2D(
-  const std::array<float, 2> & vector,
-  const geometry_msgs::msg::TransformStamped & tf)
-{
-  const double yaw = yawFromTransform(tf);
-  const double cy = std::cos(yaw);
-  const double sy = std::sin(yaw);
-  return {
-    static_cast<float>(cy * vector[0] - sy * vector[1]),
-    static_cast<float>(sy * vector[0] + cy * vector[1]),
-  };
-}
-
 }  // namespace
 
 void DnnController::configure(
@@ -175,14 +138,6 @@ void DnnController::configure(
   tf_ = tf;
   costmap_ros_ = costmap_ros;
 
-  const std::string policy_suffix = ".policy";
-  std::string parent_plugin;
-  dagger_policy_ = name_.size() > policy_suffix.size() &&
-    name_.compare(name_.size() - policy_suffix.size(), policy_suffix.size(), policy_suffix) == 0 &&
-    node_->get_parameter(
-    name_.substr(0, name_.size() - policy_suffix.size()) + ".plugin", parent_plugin) &&
-    parent_plugin == "cabot_dnn_controller::DaggerController";
-
   const std::string prefix = name_ + ".";
   node_->declare_parameter<std::string>(prefix + "trt_model", "");
   node_->get_parameter(prefix + "trt_model", trt_model_);
@@ -199,8 +154,16 @@ void DnnController::configure(
   {
     throw std::runtime_error("Command acceleration limits must be finite and positive");
   }
+  const auto frequency = node_->get_parameter("controller_frequency").as_double();
+  if (!std::isfinite(frequency) || frequency <= 0.0) {
+    throw std::runtime_error("controller_frequency must be finite and positive");
+  }
+  control_period_ns_ = rclcpp::Duration::from_seconds(1.0 / frequency).nanoseconds();
   node_->declare_parameter<double>(prefix + "transform_tolerance", 0.1);
   node_->get_parameter(prefix + "transform_tolerance", transform_tolerance_);
+  if (!std::isfinite(transform_tolerance_) || transform_tolerance_ <= 0.0) {
+    throw std::runtime_error("transform_tolerance must be finite and positive");
+  }
   node_->declare_parameter<std::string>(prefix + "base_link_frame", "");
   node_->get_parameter(prefix + "base_link_frame", base_link_frame_);
   node_->declare_parameter<std::string>(prefix + "map_frame", "");
@@ -235,6 +198,9 @@ void DnnController::configure(
     const YAML::Node config = YAML::LoadFile(config_path.string());
     odom_length_ = config["odom_encoder"]["odom_length"].as<int>();
     plan_length_ = config["plan_encoder"]["plan_length"].as<int>();
+    if (odom_length_ <= 0 || plan_length_ <= 0) {
+      throw std::runtime_error("odom_length and plan_length must be positive");
+    }
     people_encoder_enabled_ = false;
     input_velocity_ = false;
     num_people_ = 0;
@@ -494,29 +460,15 @@ void DnnController::cleanup()
   offset_sign_client_.reset();
   offset_sign_.store(0.0f);
 
-  {
-    std::lock_guard<std::mutex> plan_lock(plan_mutex_);
-    global_plan_.poses.clear();
-  }
   odom_sub_.reset();
-  {
-    std::lock_guard<std::mutex> odom_lock(odom_mutex_);
-    odom_history_.clear();
-    last_odom_header_ = std_msgs::msg::Header{};
-  }
   scan_sub_.reset();
-  {
-    std::lock_guard<std::mutex> scan_lock(scan_mutex_);
-    last_scan_.reset();
-  }
   people_sub_.reset();
   people_attention_pub_.reset();
   robot_people_attention_pub_.reset();
   {
-    std::lock_guard<std::mutex> people_lock(people_mutex_);
-    latest_people_.clear();
-    has_people_observation_ = false;
-    people_history_.clear();
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    observations_ = {};
+    last_input_ns_ = 0;
   }
 
   trt_ready_ = false;
@@ -606,6 +558,16 @@ DnnController::CommandCycleGuard::~CommandCycleGuard()
   }
 }
 
+void DnnController::setPreviousCommand(
+  const geometry_msgs::msg::Twist & command, const rclcpp::Time & stamp)
+{
+  std::lock_guard<std::mutex> command_lock(command_mutex_);
+  if (trt_ready_ && (!has_follow_path_goal_ || follow_path_running_)) {
+    command_acceleration_limiter_.setPreviousCommand(
+      command.linear.x, command.angular.z, stamp.nanoseconds());
+  }
+}
+
 void DnnController::resetCommandLimiter(const char * reason)
 {
   std::array<double, 2> acceleration;
@@ -667,136 +629,6 @@ void DnnController::followPathStatusCallback(
   if (reset) {
     resetCommandLimiter("follow_path_interrupted");
   }
-}
-
-std::vector<std::array<float, 2>> DnnController::transformPoints2D(
-  const std::vector<std::array<float, 2>> & points,
-  const geometry_msgs::msg::TransformStamped & tf) const
-{
-  const auto & t = tf.transform.translation;
-  const auto & r = tf.transform.rotation;
-  const double yaw = std::atan2(2.0 * (r.w * r.z + r.x * r.y), 1.0 - 2.0 * (r.y * r.y + r.z * r.z));
-  const double cy = std::cos(yaw);
-  const double sy = std::sin(yaw);
-
-  std::vector<std::array<float, 2>> output_points;
-  output_points.reserve(points.size());
-  for (const auto & point : points) {
-    output_points.push_back({
-      static_cast<float>(t.x + cy * point[0] - sy * point[1]),
-      static_cast<float>(t.y + sy * point[0] + cy * point[1]),
-    });
-  }
-  return output_points;
-}
-
-std::vector<float> DnnController::buildPeopleInput(
-  const geometry_msgs::msg::TransformStamped & tf_base_link_map,
-  const rclcpp::Time & current_time,
-  const std::unordered_map<std::string, std::deque<PeopleHistoryRecord>> &
-  people_history)
-{
-  const size_t people_count = static_cast<size_t>(num_people_);
-  const size_t history_count = static_cast<size_t>(people_history_length_);
-  std::vector<float> h_people(
-    people_count * history_count * static_cast<size_t>(people_dim_), 0.0f);
-  if (!people_encoder_enabled_ || num_people_ <= 0 || people_history_length_ <= 0) {
-    return h_people;
-  }
-
-  if (people_history.empty()) {
-    return h_people;
-  }
-
-  struct PeopleCandidate
-  {
-    float distance_sq{0.0f};
-    std::vector<PeopleHistoryRecord> records;
-  };
-
-  const std::int64_t current_time_ns = current_time.nanoseconds();
-  std::vector<PeopleCandidate> candidates;
-  candidates.reserve(people_history.size());
-  for (const auto & entry : people_history) {
-    const auto & records = entry.second;
-    std::vector<PeopleHistoryRecord> valid_records;
-    valid_records.reserve(records.size());
-    for (const auto & record : records) {
-      if (record.stamp_ns <= current_time_ns) {
-        valid_records.push_back(record);
-      }
-    }
-    if (valid_records.empty()) {
-      continue;
-    }
-
-    const size_t start_index =
-      valid_records.size() > history_count ? valid_records.size() - history_count : 0;
-    std::vector<PeopleHistoryRecord> history_records(valid_records.begin() + start_index, valid_records.end());
-    if (history_records.empty() || history_records.back().presence <= 0.0f) {
-      continue;
-    }
-
-    const std::array<float, 2> latest_position =
-      transformPoint2D(history_records.back().position, tf_base_link_map);
-    if (!std::isfinite(latest_position[0]) || !std::isfinite(latest_position[1])) {
-      continue;
-    }
-
-    PeopleCandidate candidate;
-    candidate.distance_sq =
-      latest_position[0] * latest_position[0] + latest_position[1] * latest_position[1];
-    candidate.records = std::move(history_records);
-    candidates.push_back(std::move(candidate));
-  }
-
-  if (candidates.empty()) {
-    return h_people;
-  }
-
-  std::sort(candidates.begin(), candidates.end(), [](const PeopleCandidate & lhs, const PeopleCandidate & rhs) {
-    return lhs.distance_sq < rhs.distance_sq;
-  });
-
-  const size_t output_count = std::min(candidates.size(), people_count);
-  for (size_t person_index = 0; person_index < output_count; ++person_index) {
-    const auto & records = candidates[person_index].records;
-    const size_t history_offset = history_count - records.size();
-    for (size_t record_index = 0; record_index < records.size(); ++record_index) {
-      const auto & record = records[record_index];
-      const size_t output_history_index = history_offset + record_index;
-      const size_t output_offset =
-        (person_index * history_count + output_history_index) *
-        static_cast<size_t>(people_dim_);
-
-      if (record.presence <= 0.0f) {
-        continue;
-      }
-
-      const std::array<float, 2> position = transformPoint2D(record.position, tf_base_link_map);
-      if (!std::isfinite(position[0]) || !std::isfinite(position[1])) {
-        continue;
-      }
-
-      std::array<float, 2> velocity{0.0f, 0.0f};
-      if (input_velocity_) {
-        velocity = transformVector2D(record.velocity, tf_base_link_map);
-        if (!std::isfinite(velocity[0]) || !std::isfinite(velocity[1])) {
-          continue;
-        }
-      }
-
-      h_people[output_offset + 0] = position[0];
-      h_people[output_offset + 1] = position[1];
-      if (input_velocity_) {
-        h_people[output_offset + 2] = velocity[0];
-        h_people[output_offset + 3] = velocity[1];
-      }
-      h_people[output_offset + static_cast<size_t>(presence_index_)] = 1.0f;
-    }
-  }
-
-  return h_people;
 }
 
 void DnnController::publishAttention(
@@ -887,149 +719,38 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
     }
   }
 
-  std::vector<PlanarVelocity> odom_history;
-  std_msgs::msg::Header odom_header;
+  const ObservationConfig config{
+    base_link_frame_, map_frame_, scan_frame_,
+    rclcpp::Duration::from_seconds(transform_tolerance_).nanoseconds(), control_period_ns_,
+    odom_length_, plan_length_, num_people_, people_history_length_, input_velocity_,
+    max_linear_vel_, max_angular_vel_};
+  Observation input;
   {
-    std::lock_guard<std::mutex> odom_lock(odom_mutex_);
-    odom_history = odom_history_;
-    odom_header = last_odom_header_;
-  }
-
-  sensor_msgs::msg::LaserScan::SharedPtr scan_msg;
-  std::unordered_map<std::string, std::deque<PeopleHistoryRecord>> people_history;
-  {
-    std::scoped_lock state_lock(scan_mutex_, people_mutex_);
-    scan_msg = last_scan_;
-    people_history = people_history_;
-  }
-  // Keep the inference time at or after every scan-aligned history record in the snapshot.
-  cmd.header.stamp = clock_->now();
-
-  if (odom_history.empty() || !scan_msg) {
-    RCLCPP_INFO(logger_, "odom or scan is not ready, return 0 velocity command");
-    return cmd;
-  }
-
-  if (odom_history.size() != odom_length_) {
-    RCLCPP_ERROR(logger_, "odom size is not correct, return 0 velocity command, input size=%zu, expected size=%zu",
-      odom_history.size(), static_cast<size_t>(odom_length_));
-    return cmd;
-  }
-  if (scan_msg->ranges.size() != kScanLength) {
-    RCLCPP_ERROR(logger_, "scan size is not correct, return 0 velocity command, input size=%ld, expected size=%ld",
-      scan_msg->ranges.size(), kScanLength);
-    return cmd;
-  }
-
-  std::vector<float> h_odom(1 * odom_length_ * 2, 0.0f);
-  for (size_t i = 0; i < odom_length_; i++) {
-    if (!std::isfinite(odom_history[i].vx) || !std::isfinite(odom_history[i].wz)) {
-      RCLCPP_ERROR(logger_, "Non-finite odometry input, return 0 velocity command");
+    std::lock_guard<std::mutex> lock(input_mutex_);
+    const auto control_time = inputTimeLocked();
+    cmd.header.stamp = control_time;
+    input = observations_.select(control_time.nanoseconds(), config);
+    try {
+      const char * error = tf_ ? input.lookup(*tf_, config) : "TF buffer unavailable";
+      if (error) {
+        RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000, "%s, return 0 velocity command", error);
+        return cmd;
+      }
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000, "Observation TF unavailable: %s", ex.what());
       return cmd;
     }
-    h_odom[i * 2 + 0] = odom_history[i].vx / static_cast<float>(max_linear_vel_);
-    h_odom[i * 2 + 1] = odom_history[i].wz / static_cast<float>(max_angular_vel_);
   }
-  if (!tf_) {
-    RCLCPP_ERROR(logger_, "tf buffer is not available, return 0 velocity command");
+
+  ObservationTensors tensors;
+  if (!tensors.build(input, config)) {
+    RCLCPP_ERROR_THROTTLE(logger_, *clock_, 1000, "Non-finite input, return 0 velocity command");
     return cmd;
   }
-
-  nav_msgs::msg::Path global_plan;
-  {
-    std::lock_guard<std::mutex> plan_lock(plan_mutex_);
-    global_plan = global_plan_;
-  }
-  if (global_plan.poses.empty()) {
-    RCLCPP_WARN(logger_, "global plan is empty, return 0 velocity command");
-    return cmd;
-  }
-
-  geometry_msgs::msg::TransformStamped tf_base_link_map;
-  geometry_msgs::msg::TransformStamped tf_base_link_scan;
-  geometry_msgs::msg::TransformStamped tf_base_link_odom;
-  const rclcpp::Time latest_tf_time(0, 0, clock_->get_clock_type());
-  try {
-    const rclcpp::Duration tf_timeout = rclcpp::Duration::from_seconds(transform_tolerance_);
-    tf_base_link_odom = tf_->lookupTransform(
-      base_link_frame_, odom_header.frame_id, latest_tf_time, tf_timeout);
-    const auto tf_odom_map = tf_->lookupTransform(
-      odom_header.frame_id, map_frame_, latest_tf_time, tf_timeout);
-    tf2::Transform base_link_odom;
-    tf2::Transform odom_map;
-    tf2::fromMsg(tf_base_link_odom.transform, base_link_odom);
-    tf2::fromMsg(tf_odom_map.transform, odom_map);
-    tf_base_link_map.header.frame_id = base_link_frame_;
-    tf_base_link_map.child_frame_id = map_frame_;
-    // The latest map correction and body pose have separate source times.
-    // Leave the composite stamp unset because the source times differ.
-    tf_base_link_map.transform = tf2::toMsg(base_link_odom * odom_map);
-    tf_base_link_scan = tf_->lookupTransform(
-      base_link_frame_, scan_frame_, latest_tf_time, tf_timeout);
-  } catch (const tf2::TransformException & ex) {
-    RCLCPP_ERROR(logger_, "Failed to lookup transform: %s", ex.what());
-    return cmd;
-  }
-  const auto tf_now = clock_->now();
-  const double odom_age =
-    (tf_now - rclcpp::Time(odom_header.stamp, tf_now.get_clock_type())).seconds();
-  const rclcpp::Time body_stamp(tf_base_link_odom.header.stamp, tf_now.get_clock_type());
-  const double body_age = (tf_now - body_stamp).seconds();
-  // Latest lookups must not hide a stopped odometry source. Stamp zero denotes a static TF.
-  if (odom_age > transform_tolerance_ ||
-    (body_stamp.nanoseconds() != 0 && body_age > transform_tolerance_))
-  {
-    RCLCPP_WARN_THROTTLE(
-      logger_, *clock_, 1000,
-      "Odometry or body transform is stale, return 0 velocity command (odom=%.3f s, TF=%.3f s)",
-      odom_age, body_age);
-    return cmd;
-  }
-
-  std::vector<std::array<float, 2>> map_plan_poses(global_plan.poses.size());
-  for (size_t i = 0; i < global_plan.poses.size(); i++) {
-    map_plan_poses[i][0] = static_cast<float>(global_plan.poses[i].pose.position.x);
-    map_plan_poses[i][1] = static_cast<float>(global_plan.poses[i].pose.position.y);
-  }
-
-  const std::vector<std::array<float, 2>> base_plan_poses = transformPoints2D(map_plan_poses, tf_base_link_map);
-  size_t nearest_plan_index = 0;
-  float nearest_plan_distance_sq = std::numeric_limits<float>::infinity();
-  for (size_t i = 0; i < base_plan_poses.size(); i++) {
-    const float x = base_plan_poses[i][0];
-    const float y = base_plan_poses[i][1];
-    const float distance_sq = x * x + y * y;
-    if (distance_sq < nearest_plan_distance_sq) {
-      nearest_plan_distance_sq = distance_sq;
-      nearest_plan_index = i;
-    }
-  }
-  // select only the plan points located ahead of the robot
-  const std::vector<std::array<float, 2>> base_plan_poses_from_nearest(
-    base_plan_poses.begin() + nearest_plan_index,
-    base_plan_poses.end());
-
-  std::vector<float> h_plan(1 * plan_length_ * 2, 0.0f);
-  for (size_t i = 0; i < plan_length_; i++) {
-    const size_t plan_index =
-      (i < base_plan_poses_from_nearest.size()) ? i : (base_plan_poses_from_nearest.size() - 1);
-    h_plan[i * 2 + 0] = base_plan_poses_from_nearest[plan_index][0];
-    h_plan[i * 2 + 1] = base_plan_poses_from_nearest[plan_index][1];
-  }
-
-  std::vector<float> h_scan(1 * kScanLength, 0.0f);
-  for (size_t i = 0; i < kScanLength; i++) {
-    float r = scan_msg->ranges[i];
-    if (!std::isfinite(r)) {
-      r = kScanRangeMax;
-    }
-    h_scan[i] = r;
-  }
-
-  std::vector<float> h_people;
-  if (people_encoder_enabled_) {
-    h_people = buildPeopleInput(tf_base_link_map, cmd.header.stamp, people_history);
-  }
+  const auto & h_odom = tensors.odom;
+  const auto & h_plan = tensors.plan;
+  const auto & h_scan = tensors.scan;
+  const auto & h_people = tensors.people;
 
   float v_pred = 0.0;
   float w_pred = 0.0;
@@ -1137,10 +858,7 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
   std::string diagnostic;
   {
     std::lock_guard<std::mutex> command_lock(command_mutex_);
-    // DAgger's teacher/mixed-command collection keeps its original policy output.
-    const auto limited = dagger_policy_ ?
-      CommandAccelerationLimiter::Result{physical_linear, physical_angular, 0.0, false, false} :
-      command_acceleration_limiter_.limit(
+    const auto limited = command_acceleration_limiter_.limit(
       physical_linear, physical_angular, rclcpp::Time(cmd.header.stamp).nanoseconds(),
       max_linear_acceleration_, max_angular_acceleration_);
     cmd.twist.linear.x = limited.linear;
@@ -1264,27 +982,12 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
       }
     }
 
-    const auto & t_scan = tf_base_link_scan.transform.translation;
-    const auto & r_scan = tf_base_link_scan.transform.rotation;
-    const double scan_yaw = std::atan2(2.0 * (r_scan.w * r_scan.z + r_scan.x * r_scan.y), 1.0 - 2.0 * (r_scan.y * r_scan.y + r_scan.z * r_scan.z));
-    std::vector<std::array<float, 2>> base_scan_points;
-    base_scan_points.reserve(kScanLength);
-    for (size_t i = 0; i < kScanLength; i++) {
-      const float r = h_scan[i];
-      const float angle = scan_msg->angle_min + i * scan_msg->angle_increment;
-
-      const float local_x = r * std::cos(angle);
-      const float local_y = r * std::sin(angle);
-      const float base_x = t_scan.x + std::cos(scan_yaw) * local_x - std::sin(scan_yaw) * local_y;
-      const float base_y = t_scan.y + std::sin(scan_yaw) * local_x + std::cos(scan_yaw) * local_y;
-
-      base_scan_points.push_back({
-        static_cast<float>(base_x),
-        static_cast<float>(base_y),
-      });
-    }
-    for (const auto & point : base_scan_points) {
-      const cv::Point px = toPixel(point[0], point[1]);
+    const auto & scan = *input.scan.message;
+    for (size_t i = 0; i < h_scan.size(); ++i) {
+      const double angle = scan.angle_min + i * static_cast<double>(scan.angle_increment);
+      const auto point = input.base_from_sensor *
+        tf2::Vector3(h_scan[i] * std::cos(angle), h_scan[i] * std::sin(angle), 0);
+      const cv::Point px = toPixel(point.x(), point.y());
       if (px.x >= 0 && px.x < kImageSize && px.y >= 0 && px.y < kImageSize) {
         image.at<cv::Vec3b>(px.y, px.x) = cv::Vec3b(128, 128, 128);
       }
@@ -1407,10 +1110,8 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
     }
 
     try {
-      const rclcpp::Duration tf_timeout =
-        rclcpp::Duration::from_seconds(transform_tolerance_);
       const auto tf_base_link_robot = tf_->lookupTransform(
-        base_link_frame_, "base_link", latest_tf_time, tf_timeout);
+        base_link_frame_, "base_link", tf2::TimePointZero);
       const float half_length = kCabot3K4BodyLength / 2.0f;
       const float half_width = kCabot3K4BodyWidth / 2.0f;
       const auto & robot = tf_base_link_robot.transform.translation;
@@ -1429,10 +1130,10 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
       const float segment_offset = -0.3f;
       const float line_len = 2.0f;
       cv::line(image, toPixel(0.0f, segment_offset),
-        toPixel(line_len * h_odom[0], segment_offset),
+        toPixel(line_len * h_odom[h_odom.size() - 2], segment_offset),
         cv::Scalar(40, 39, 214), 1, cv::LINE_AA);
 
-      const float odom_yaw_vel = h_odom[1];
+      const float odom_yaw_vel = h_odom.back();
       const float arc_span =
         std::max(20.0f, std::min(140.0f, std::abs(odom_yaw_vel) * 60.0f));
       const float start_deg = (odom_yaw_vel >= 0.0f) ? 0.0f : -arc_span;
@@ -1491,10 +1192,22 @@ geometry_msgs::msg::TwistStamped DnnController::computeVelocityCommands(
   return cmd;
 }
 
+rclcpp::Time DnnController::inputTimeLocked()
+{
+  const auto now = clock_->now();
+  if (now.nanoseconds() < last_input_ns_) {
+    // A simulator can restart /clock without restarting the Nav2 plugin.
+    observations_ = {};
+    resetCommandLimiter("clock_reset");
+  }
+  last_input_ns_ = now.nanoseconds();
+  return now;
+}
+
 void DnnController::setPlan(const nav_msgs::msg::Path & path)
 {
-  std::lock_guard<std::mutex> plan_lock(plan_mutex_);
-  global_plan_ = path;
+  std::lock_guard<std::mutex> lock(input_mutex_);
+  observations_.add(std::make_shared<nav_msgs::msg::Path>(path), inputTimeLocked().nanoseconds());
 }
 
 void DnnController::setSpeedLimit(const double &, const bool &)
@@ -1504,152 +1217,25 @@ void DnnController::setSpeedLimit(const double &, const bool &)
 
 void DnnController::odomCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
-  if (!trt_ready_) {
-    RCLCPP_INFO(logger_, "TensorRT is not ready");
-    return;
-  }
-
-  std::lock_guard<std::mutex> odom_lock(odom_mutex_);
-  last_odom_header_ = msg->header;
-  odom_history_.push_back({
-    static_cast<float>(msg->twist.twist.linear.x),
-    static_cast<float>(msg->twist.twist.angular.z),
-  });
-  if (odom_history_.size() > static_cast<size_t>(odom_length_)) {
-    // if history is longer than input odom length, discard old data
-    while (odom_history_.size() > static_cast<size_t>(odom_length_)) {
-      odom_history_.erase(odom_history_.begin());
-    }
-  } else if (odom_history_.size() < static_cast<size_t>(odom_length_)) {
-    // if history is shorter than input odom length, fill with the initial value
-    odom_history_.insert(odom_history_.begin(), static_cast<size_t>(odom_length_) - odom_history_.size(), odom_history_.front());
-  }
+  std::lock_guard<std::mutex> lock(input_mutex_);
+  observations_.add(msg, inputTimeLocked().nanoseconds());
 }
 
 void DnnController::scanCallback(const sensor_msgs::msg::LaserScan::SharedPtr msg)
 {
-  const rclcpp::Time stamp = clock_->now();
-  std::scoped_lock state_lock(scan_mutex_, people_mutex_);
-  last_scan_ = msg;
-  // Advance people history on each /scan update using the latest /people observation.
-  updatePeopleHistoryLocked(stamp.nanoseconds());
-}
-
-void DnnController::updatePeopleHistoryLocked(const std::int64_t stamp_ns)
-{
-  if (!people_encoder_enabled_ || people_history_length_ <= 0 || !has_people_observation_) {
+  std::lock_guard<std::mutex> lock(input_mutex_);
+  if (!observations_.add(msg, inputTimeLocked().nanoseconds())) {
+    RCLCPP_WARN_THROTTLE(
+      logger_, *clock_, 5000, "Invalid scan geometry (%zu ranges, expected %zu)",
+      msg->ranges.size(), kScanLength);
     return;
-  }
-
-  const size_t max_history_size = static_cast<size_t>(people_history_length_);
-  std::vector<std::string> erase_keys;
-  for (auto & [key, records] : people_history_) {
-    const auto observed = latest_people_.find(key);
-    if (observed != latest_people_.end()) {
-      PeopleHistoryRecord record = observed->second;
-      record.stamp_ns = stamp_ns;
-      records.push_back(record);
-    } else {
-      PeopleHistoryRecord absent_record;
-      absent_record.stamp_ns = stamp_ns;
-      absent_record.presence = 0.0f;
-      records.push_back(absent_record);
-    }
-    while (records.size() > max_history_size) {
-      records.pop_front();
-    }
-    const bool has_observed_record = std::any_of(
-      records.begin(), records.end(), [](const auto & record) {
-        return record.presence > 0.0f;
-      });
-    if (!has_observed_record) {
-      erase_keys.push_back(key);
-    }
-  }
-  for (const auto & key : erase_keys) {
-    people_history_.erase(key);
-  }
-  for (const auto & [key, latest_record] : latest_people_) {
-    if (people_history_.count(key) > 0) {
-      continue;
-    }
-    PeopleHistoryRecord record = latest_record;
-    record.stamp_ns = stamp_ns;
-    people_history_[key].push_back(record);
   }
 }
 
 void DnnController::peopleCallback(const people_msgs::msg::People::SharedPtr msg)
 {
-  if (!people_encoder_enabled_ || people_history_length_ <= 0) {
-    return;
-  }
-
-  if (map_frame_.empty()) {
-    RCLCPP_ERROR_THROTTLE(
-      logger_, *clock_, 5000,
-      "Ignoring people message because map_frame is not set");
-    return;
-  }
-
-  const std::string & source_frame = msg->header.frame_id;
-  if (source_frame != map_frame_) {
-    RCLCPP_ERROR_THROTTLE(
-      logger_, *clock_, 5000,
-      "Ignoring people message because header.frame_id must be '%s', got '%s'",
-      map_frame_.c_str(), source_frame.c_str());
-    return;
-  }
-
-  std::unordered_map<std::string, size_t> name_counts;
-  name_counts.reserve(msg->people.size());
-  for (const auto & person : msg->people) {
-    if (!person.name.empty()) {
-      ++name_counts[person.name];
-    }
-  }
-  std::unordered_map<std::string, PeopleHistoryRecord> observed_people;
-  observed_people.reserve(msg->people.size());
-  for (size_t i = 0; i < msg->people.size(); ++i) {
-    const auto & person = msg->people[i];
-    if (person.name.empty()) {
-      RCLCPP_WARN_THROTTLE(
-        logger_, *clock_, 5000,
-        "Ignoring person at index %zu because name is empty", i);
-      continue;
-    }
-    if (name_counts.at(person.name) > 1) {
-      RCLCPP_WARN_THROTTLE(
-        logger_, *clock_, 5000,
-        "Ignoring person because name '%s' is duplicated", person.name.c_str());
-      continue;
-    }
-    const float x = static_cast<float>(person.position.x);
-    const float y = static_cast<float>(person.position.y);
-    if (!std::isfinite(x) || !std::isfinite(y)) {
-      continue;
-    }
-    const float vx = static_cast<float>(person.velocity.x);
-    const float vy = static_cast<float>(person.velocity.y);
-    const bool velocity_is_finite = std::isfinite(vx) && std::isfinite(vy);
-    // Position-only models do not depend on velocity, so keep detections whose
-    // positions are valid even when the message has no usable velocity.
-    if (input_velocity_ && !velocity_is_finite) {
-      continue;
-    }
-
-    PeopleHistoryRecord record;
-    record.position = {x, y};
-    if (velocity_is_finite) {
-      record.velocity = {vx, vy};
-    }
-    record.presence = 1.0f;
-    observed_people.emplace(person.name, record);
-  }
-
-  std::lock_guard<std::mutex> people_lock(people_mutex_);
-  latest_people_ = std::move(observed_people);
-  has_people_observation_ = true;
+  std::lock_guard<std::mutex> lock(input_mutex_);
+  observations_.add(msg, inputTimeLocked().nanoseconds());
 }
 
 }  // namespace cabot_dnn_controller
